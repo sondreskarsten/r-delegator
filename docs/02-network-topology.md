@@ -1,29 +1,43 @@
 # 02 — Network Topology on IPA Workbench
 
 The IPA Workbench environment has specific networking behavior that
-shapes deployment. Read this before writing any code.
+shapes deployment. Read this before writing code that crosses container
+boundaries.
 
-## What's true on IPA
+## Where things really live
 
-- The "RStudio Server" the user sees is itself an ECS-managed container.
-- That container has `/var/run/docker.sock` mounted from the ECS host.
-- So when you run `docker ps` inside RStudio's terminal, you see ECS
-  agent containers (`amazon-ecs-pause`, `amazon-ecs-agent`, the RStudio
-  container itself). The Docker daemon is the ECS host's daemon, not a
-  daemon-in-daemon.
-- Containers you create from RStudio's terminal are **siblings** of the
-  RStudio container, not children of it.
-- They share the ECS host's networking, but each container has its own
-  network namespace by default.
+- The "RStudio Server" the user logs into is itself an ECS-managed
+  container.
+- That container has `/var/run/docker.sock` bind-mounted from the ECS
+  host.
+- So `docker ps` from inside RStudio's terminal shows the ECS daemon's
+  containers — not a daemon-in-daemon. You're a sibling of those
+  containers, not a child.
+- Containers you spawn from inside RStudio's terminal are **siblings**
+  of the RStudio container, sharing the ECS host's daemon and network.
 
-## The asset-path SPA problem
+## The asset-path SPA problem (background)
 
-LibreChat runs in a sibling container, publishes port 3080. From
-RStudio's terminal: `curl http://localhost:3080` returns 200 only if the
-LibreChat container is in the same network namespace as the RStudio
-container's network namespace.
+LibreChat is a single-page React app with root-relative asset paths
+(`/assets/index.js`). RStudio Workbench's web proxy at
+`https://ipa-rstudio.tech.dnb.no/p/<random>/` rewrites the root URL but
+*not* asset paths in the HTML body. Asset 404s; page renders blank.
 
-By default they're not. So we use:
+This repo doesn't solve that. The user opens LibreChat one of:
+1. Through VSCode IDE on the same Workbench (subdomain port forwarding
+   handles SPAs).
+2. SSH local-port-forward from laptop: `ssh -L 3080:localhost:3080`.
+
+Document this in the deploy README.
+
+## The `network_mode: container:` trick
+
+By default a sibling container has its own network namespace. Then
+`curl localhost:3080` from RStudio's terminal cannot reach LibreChat
+because they're in different namespaces.
+
+Solution: put the LibreChat api container into the RStudio container's
+namespace.
 
 ```yaml
 services:
@@ -31,88 +45,98 @@ services:
     network_mode: "container:<rstudio-container-id>"
 ```
 
-This puts the LibreChat api container into the RStudio container's
-network namespace. Now `localhost:3080` from RStudio's terminal reaches
-LibreChat. Same trick for Mongo, Qdrant, etc.
-
-The RStudio container ID is dynamic. The startup script must look it up:
+The RStudio container ID is dynamic per boot. Startup script looks it up
+and sed-edits the compose file:
 
 ```bash
 RSTUDIO_CID=$(docker ps --filter name=rstudio-server --format '{{.ID}}' | head -1)
+sed -i "s|network_mode:.*\"container:.*\"|network_mode: \"container:$RSTUDIO_CID\"|" librechat.yml
 ```
 
-And templating the compose file's `network_mode` line at boot.
+Same trick for Mongo, Qdrant, etc — all in the same compose stack.
 
-## The browser problem
+## Where the bridge and R MCP live
 
-RStudio Workbench exposes its viewer pane via a path-prefix proxy:
-`https://ipa-rstudio.tech.dnb.no/p/<random-id>/`. LibreChat is a SPA
-with root-relative asset paths (`/assets/index.js`). The proxy doesn't
-rewrite asset paths. Result: HTML loads, JS 404s, page is blank.
+Both run on the **host network namespace** (which == RStudio container's
+namespace once the trick above is applied). So:
 
-This repo doesn't solve that. The user has to choose one of:
+- From the host (= RStudio terminal) to bridge: `localhost:9191`
+- From the host to R MCP: `localhost:7860`
+- From a containerized service (LibreChat api) to bridge:
+  `host.docker.internal:9191` with `extra_hosts:
+  host.docker.internal:host-gateway` in compose.
+- From LibreChat api to R MCP SSE: `host.docker.internal:7860/sse`,
+  same mechanism.
 
-1. Open LibreChat from VSCode IDE on the same Workbench (subdomain-style
-   port forwarding handles SPAs).
-2. SSH local-port-forward from their laptop: `ssh -L 3080:localhost:3080`.
-3. Rebuild LibreChat with `BASE_PATH=/p/<id>/` in Vite (impractical).
+## Why `host.docker.internal` works here
 
-Document recommends option 1 or 2.
+LibreChat's api container is in a separate network namespace from the
+host (it gets the docker bridge network). `extra_hosts:
+host.docker.internal:host-gateway` tells docker to inject a
+`/etc/hosts` entry pointing at the gateway IP, which routes back to the
+host. Standard docker-compose pattern.
 
-## The bridge
+## LibreChat's MCP allowlist
 
-A separate process the user runs (named `vqltest`, lives in `~/vqltest/`)
-serves an OpenAI-compatible API at `http://localhost:9191/v1`. Bearer
-token: `1234`. Routes to ~20 models via the corporate
-`copilot-proxy.dnb.ghe.com` endpoint.
+LibreChat 0.7.6+ has SSRF protection — connections to internal IPs and
+domains are blocked unless explicitly allowed. So `host.docker.internal`
+must appear in `mcpSettings.allowedDomains`:
 
-The bridge is in the host network namespace (or RStudio's, it's the
-same after the trick above). So:
+```yaml
+mcpSettings:
+  allowedDomains:
+    - "host.docker.internal"
+    - "localhost"
+    - "127.0.0.1"
+```
 
-- From the R MCP server (host namespace): `http://localhost:9191/v1`.
-- From inside a LibreChat container: `http://host.docker.internal:9191/v1`,
-  with `extra_hosts: host.docker.internal:host-gateway` in compose.
+Without this, `[MCP][r-delegator] Failed to initialize: Domain ... is
+not allowed` shows up in container logs and the dropdown doesn't show
+the server.
 
-Bridge dies on instance restart. Startup script restarts it.
+## Persistence
 
-## Persistent vs ephemeral
+- `~/` survives instance restart. Repo, R MCP source, LibreChat
+  bind-mounts (`~/aistack/compose/data-node/`, `qdrant_data/`,
+  `meili_data/`) all live here.
+- Loaded Docker images on the ECS host **may** survive (observed once);
+  don't rely on it. Re-loading from `*.tar.gz` files is idempotent and
+  cheap if needed.
+- Container *processes* don't survive. Compose `up -d` recreates from
+  the compose file each boot.
+- Bridge process (`vqltest`) is on the host. Doesn't survive boot.
+  Startup script restarts.
+- R MCP process (`Rscript serve.R` under `supergateway`) is on the
+  host. Same.
 
-- `~/` survives instance restart. Anything else does not.
-- Loaded Docker images on the ECS host **may** survive (they did across
-  one observed restart). Don't rely on it. Re-loading from tar.gz files
-  on first boot is idempotent and cheap.
-- Docker daemon state itself: container metadata may be wiped. Compose
-  is the source of truth — `docker compose up -d` recreates containers
-  from the compose file.
+## Startup order
 
-## Startup ordering
+`startup/user-defined-startup.sh` enforces:
 
-On instance boot (handled by `~/admin-scripts/user-defined-startup.sh`):
+1. Wait for Docker daemon (max 60s).
+2. Find RStudio container ID, write `/tmp/rstudio_cid`.
+3. Bridge: restart if not responding to `/v1/models`.
+4. R MCP: restart supergateway if `/sse` not reachable.
+5. Workspace Shiny (M3): restart if `:7861` not reachable.
+6. LibreChat compose: bring up (sed-edit network_mode first).
 
-1. Wait for Docker daemon ready (`docker info` returns).
-2. Find RStudio container ID, write to `/tmp/rstudio_cid` for compose.
-3. Start the bridge (`nohup bash ~/vqltest/start-bridge.sh &`).
-4. Wait for bridge ready (`curl localhost:9191/v1/models`).
-5. Start R MCP server (`nohup Rscript ~/r-delegator/r-mcp/serve.R &`).
-6. Wait for MCP ready (`curl localhost:7860/health`).
-7. `docker compose up -d` for LibreChat stack (which references RStudio
-   container ID for network_mode).
-8. Done. User can open browser.
-
-If any step fails, log to `~/admin-scripts/user-defined-startup.log` and
-continue. The user can inspect the log.
+Each step logs to `~/admin-scripts/user-defined-startup.log`. Failures
+log a warning and the script continues to the next step (so a broken
+bridge doesn't block LibreChat from starting and serving the existing
+chat history).
 
 ## Names and ports
 
-| Component | Port | Where it binds |
+| Component | Port | Network namespace |
 |---|---|---|
-| LibreChat UI | 3080 | RStudio container's network namespace |
-| LibreChat Mongo | 27017 | Same |
-| LibreChat Meilisearch | 7700 | Same |
+| LibreChat UI | 3080 | RStudio container's |
+| Mongo | 27017 | Same |
+| Meilisearch | 7700 | Same |
 | LibreChat rag_api | 8000 | Same |
 | Qdrant | 6333 | Same |
-| Bridge | 9191 | Host network namespace = RStudio's |
-| R MCP server | 7860 | Same |
+| Bridge | 9191 | Host (= RStudio container's after trick) |
+| R MCP via supergateway | 7860 | Same |
+| Workspace Shiny | 7861 | Same |
 
-Port 7860 chosen to avoid clashing with anything on IPA. Configurable
-via env var `R_MCP_PORT` if needed.
+7860 and 7861 chosen to avoid known IPA service ports. Override via
+`R_MCP_PORT` and `WORKSPACE_PORT` env vars if needed.

@@ -1,47 +1,60 @@
 # libchat/librechat.yaml
 #
-# LibreChat config that wires in the R MCP server and pins to the bridge.
-# Drop this at ~/aistack/compose/librechat.yaml (overwrites the default).
-# Restart LibreChat compose stack after changes.
+# Drop at ~/aistack/compose/librechat.yaml (overwriting whatever's there).
+# Restart the LibreChat compose stack after edits:
+#   cd ~/aistack/compose && sudo docker compose -f librechat.yml restart api
 
 version: 1.2.0
-
 cache: true
 
-# Endpoints — the bridge looks like an OpenAI-compatible endpoint.
+# === Endpoints ===
+# The bridge looks like an OpenAI-compatible endpoint.
+
 endpoints:
   custom:
     - name: "Bridge"
-      apiKey: "${OPENAI_API_KEY}"
+      apiKey: "1234"
       baseURL: "http://host.docker.internal:9191/v1"
       models:
         default:
           - "claude-opus-4.6"
           - "claude-sonnet-4.6"
           - "claude-haiku-4.5"
+          - "gpt-5.4"
+          - "gpt-4.1"
         fetch: false
       titleConvo: true
       titleModel: "claude-haiku-4.5"
       summarize: true
       summaryModel: "claude-haiku-4.5"
       modelDisplayLabel: "Bridge"
-      iconURL: "https://anthropic.com/favicon.ico"
 
-# MCP servers — the orchestrator gets tools from these.
+# === MCP servers ===
+# r-delegator runs on the host (port 7860 via supergateway).
+# host.docker.internal resolves via extra_hosts in compose override.
+
 mcpServers:
   r-delegator:
-    type: "sse"
-    url: "http://host.docker.internal:7860/sse"
-    timeout: 60000
-    description: "R session delegation. Run analyses against the user's live R data."
-    # The single tool delegate_to_r is auto-discovered from the MCP server.
+    type: sse
+    url: http://host.docker.internal:7860/sse
+    timeout: 120000          # 2 min — delegations can be slow
+    initTimeout: 15000
+    serverInstructions: true # use server-provided tool descriptions
+    iconPath: "/app/client/public/assets/logo.svg"
+    # The single tool delegate_to_r is auto-discovered.
 
-# Memory and RAG (M5; stub for now).
-ragSettings:
-  embedderEndpoint: "http://host.docker.internal:9191/v1"
-  embeddingModel: "text-embedding-3-small"
+# === MCP global settings ===
+# host.docker.internal must be allowlisted explicitly per LibreChat
+# v0.7.6+ SSRF protection.
 
-# Interface tweaks.
+mcpSettings:
+  allowedDomains:
+    - "host.docker.internal"
+    - "localhost"
+    - "127.0.0.1"
+
+# === Interface ===
+
 interface:
   modelSelect: true
   parameters: false
@@ -49,3 +62,12 @@ interface:
   prompts: true
   bookmarks: true
   multiConvo: true
+  sidePanel: true
+
+# === RAG settings (M5 — placeholder for now) ===
+# rag_api container handles embeddings; we'll wire to the bridge in M5.
+# Bridge must expose /v1/embeddings — verify before enabling.
+
+# ragSettings:
+#   embedderEndpoint: "http://host.docker.internal:9191/v1"
+#   embeddingModel: "text-embedding-3-small"

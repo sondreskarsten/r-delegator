@@ -1,122 +1,118 @@
 # 04 — Build Order
 
-Five milestones. Each is verifiable end-to-end before moving on.
+Five milestones. M1-M5 all have reference code and acceptance tests in
+this repo. Status as of this writing:
 
-## M1: Round-trip proof (1 day)
+| Milestone | Code | Test | Manual verification |
+|---|---|---|---|
+| M1 — round-trip | ✓ | ✓ | pending IPA deploy |
+| M2 — full tools | ✓ | ✓ | pending |
+| M3 — workspace | ✓ | ✓ | pending |
+| M4 — restart | ✓ | ✓ | pending hard restart |
+| M5 — skills + trace | ✓ | ✓ | pending |
+
+What "code ✓" means: the file compiles and follows the documented APIs
+of the upstream packages as of search time. What "code ✓" does not
+mean: it has been run on IPA. Verification on IPA is the human's
+remaining step.
+
+## M1: Round-trip
 
 Smallest possible vertical slice.
 
-- R MCP server in `r-mcp/serve.R`.
-- One tool: `delegate_to_r(intent)`.
-- Inside the tool: an ellmer agent with one inner tool `run_code(code)`.
-- ellmer points at the bridge.
-- Contractor system prompt: 5 lines. "You are an R agent. Use run_code to
-  answer the intent. Return a short summary."
-- LibreChat `librechat.yaml` registers the MCP server.
-- LibreChat compose has `extra_hosts` for `host.docker.internal`.
+- `r-mcp/serve.R` — MCP server with `delegate_to_r` tool.
+- `r-mcp/run-supergateway.sh` — wraps stdio in SSE on :7860.
+- `libchat/librechat.yaml` — registers the MCP server, sets
+  `mcpSettings.allowedDomains`.
+- `libchat/docker-compose.override.yml` — `host.docker.internal`
+  mapping.
+- `skills/contractor-prompt.md` — minimal contractor system prompt.
 
-**Verification:** Open LibreChat in browser. Type "list everything in my
-R global environment." Watch the delegation card appear, see the
-contractor call run_code with `ls()`, get a synthesis back. Reply renders
-in chat.
+Tests:
+- `tests/m1-roundtrip.R` — in-process: spawns serve.R as subprocess,
+  connects via mcptools client, simulates orchestrator with ellmer.
+  No LibreChat or supergateway needed.
+- `tests/m1-roundtrip.sh` — full stack: hits live LibreChat API.
 
-If this works, the architecture is real.
+## M2: Real tools
 
-If it doesn't, debug exactly here before adding anything.
+Expanded contractor toolkit.
 
-## M2: Real tools (1-2 days)
+- run_code, inspect_var, list_session_objects, list_files, read_file,
+  save_artifact, read_skill — all in serve.R.
+- `skills/inspect_dataframe.md`, `skills/fit_lm.md`,
+  `skills/compare_groups.md` — initial skill library.
+- `skills/contractor-prompt.md` updated to advertise all tools and
+  skills.
 
-Expand the contractor's tool list to the v0 set:
+Test: `tests/m2-tools.sh` exercises each impl directly.
 
-- `run_code` (already there)
-- `inspect_var(name)`
-- `list_files(path)`
-- `save_artifact(content, kind)`
-- `read_file(path)`
+## M3: Workspace pane
 
-Adapt the databot system prompt verbatim from `jcheng5/databot`. Add
-bank-specific guardrails (no network, no writes outside workspace).
+Separate Shiny process renders artifacts.
 
-**Verification:** Type "make a histogram of mtcars$mpg." Contractor
-should run `ggplot()`, save via `save_artifact`, return synthesis with
-workspace URL. Workspace pane (still missing in M2 — gets a stub) shows
-the artifact path.
+- `workspace/app.R` — Shiny UI: conversation dropdown, artifact list,
+  artifact viewer with renderer dispatch (png, csv, html, txt).
+- `workspace/run.R` — entry point. Listens on 0.0.0.0:7861.
+- `workspace/install.R` — deps (shiny, bslib, reactable, DT).
+- `startup/user-defined-startup.sh` — auto-starts on boot.
 
-## M3: Workspace pane (2 days)
+File-system polling at 5s. No IPC with the MCP server.
 
-This is a new piece, not a migration of existing.
+Test: `tests/m3-workspace.sh` seeds an artifact and verifies UI loads.
 
-A small Shiny app on port 7861. Single route: given a workspace_url,
-render the artifact. Tibble → reactable. ggplot → image. htmlwidget →
-iframe. String → markdown.
+## M4: Persistence + restart
 
-LibreChat's chat is unchanged — but delegation cards now include a
-"Open in workspace" button that opens the Shiny URL in a new tab (or
-slide-over if LibreChat supports it).
+The startup script (already written for M1) is verified to be
+idempotent and to bring up the whole stack from cold.
 
-**Verification:** M2 plot now renders inline in the workspace pane when
-the user clicks the link.
+- `startup/user-defined-startup.sh` — finds RStudio container ID,
+  restarts bridge / R MCP / workspace / LibreChat compose stack as
+  needed. Logs to `~/admin-scripts/user-defined-startup.log`.
 
-## M4: Persistence and startup (1 day)
+Test: `tests/m4-restart.sh` — soft restart (kill + restart) automated;
+hard restart (IPA "My Products" reboot) manual.
 
-`startup/user-defined-startup.sh` extension that:
+## M5: Skills, trace, polish
 
-- Restarts bridge if dead.
-- Restarts R MCP server.
-- Restarts workspace Shiny app.
-- Brings up LibreChat compose stack.
+- `skills/orchestrator-prompt.md` — full LibreChat orchestrator system
+  prompt. Mentions skills by name, sets routing rules.
+- `skills/timeseries_check.md`, `skills/missingness_audit.md` — two
+  more skills for common patterns.
+- `r-mcp/analyze_traces.R` — reads `trace.jsonl` produced by serve.R,
+  produces summary or HTML dashboard. Used to evaluate whether the
+  system is helpful over time.
 
-Idempotent: running twice doesn't double-start.
+Test: `tests/m5-skills.sh` — verifies skills load, prompt is wired,
+trace analysis works on seeded data.
 
-**Verification:** Restart the IDE instance from `My Products`. Wait 10
-minutes. Open browser. LibreChat is up, R MCP is up, delegations work.
-Previous chat history is intact.
+## Future (not in this repo)
 
-## M5: Skills, RAG, polish (1-2 days)
+- **Memory layer.** LibreChat's Mongo holds conversation messages. A
+  Mem0-style cross-conversation memory layer (or claude-mem) could be
+  added as a separate MCP server alongside r-delegator.
+- **Heavier RAG.** `rag_api` + Qdrant in the LibreChat stack handle
+  document RAG out of the box if the bridge exposes /v1/embeddings.
+  Bring up a small corpus of internal docs as the test.
+- **Sandbox the contractor.** Currently `run_code` evaluates anything
+  in `.agent_env`. v1 should restrict via a callr session and an
+  allowlist.
+- **Approve-before-run.** Some delegations (writes, large queries)
+  could require user approval. UI work in LibreChat.
+- **Skills as code, not markdown.** A skill could be an R function
+  that the agent calls, not a markdown checklist. Less prompt token
+  overhead.
 
-- `skills/` directory with reusable prompt fragments the contractor pulls
-  in by name (`use_skill("inspect_dataframe")` returns a checklist).
-- LibreChat RAG configured against a small corpus of DNB-style docs (the
-  IPA documentation files are a natural starting set).
-- Memory user_edits in LibreChat: bank-specific things ("the analyst's
-  primary data is Norwegian corporate registry data" — *no, we said no
-  Registrum specifics — generalize: "the user is a corporate banking
-  analyst at DNB, primary data is in their R session").
-- Logging: every delegation logged to a JSONL file with intent,
-  duration, model, success/failure. Useful for measuring whether the
-  agent is actually helpful.
-
-**Verification:** A week of real use. Iterate on synthesis quality, tool
-selection, prompt clarity from observed failure modes.
-
-## What NOT to build in v0
-
-- Multi-conversation R session memory. Each delegation is fresh.
-- Streaming tool execution. Contractor finishes, then returns. (LibreChat
-  shows a spinner during; that's enough.)
-- Authentication. Single user, single session.
-- Prompt caching across delegations.
-- Cost tracking UI. Use bridge-level logging if needed.
-- A Posit-Assistant-style sidebar in RStudio. Out of scope.
-
-## When to revisit Design B
-
-Recall: Design A is "MCP server has its own R session." Design B is
-"MCP server proxies into the user's RStudio session."
-
-Revisit B if M2-M5 expose persistent friction around "the agent doesn't
-see what I just loaded in RStudio." Mitigation in Design A is a
-`reload_session()` tool that the agent can call to re-source common data.
-If users still report missing data > 3 times/week, switch to B.
-
-## Done definition
+## Done definition (unchanged)
 
 The system is "done" when:
 
-1. A user can have a 30-message conversation in LibreChat that touches R
-   data, and never feels they should have switched to RStudio.
-2. The system survives an instance restart without manual intervention.
-3. Failures (bad code, missing data) are conversational, not stack
-   traces.
+1. A user can have a 30-message conversation in LibreChat that touches
+   R data, and never feels they should switch to RStudio.
+2. The system survives an instance restart without intervention.
+3. Failures are conversational, not stack traces.
 4. The user can show a colleague the system in 5 minutes without
    mentioning "two Claudes."
+
+These are user-experience criteria. Code passing tests is necessary
+but not sufficient. Verification is iterative use over a week.

@@ -1,105 +1,144 @@
 # CLAUDE.md — Instructions for Claude Code
 
-This file tells Claude Code (the agentic CLI) how to work with this repo.
+This file tells Claude Code how to work with this repo.
+
+## Status
+
+M1 + M2 are coded against verified APIs (see "API verification" below).
+M3, M4, M5 specs are written; code stubs only.
 
 ## Read first
 
 1. `docs/00-spec-overview.md`
 2. `docs/01-architecture.md`
-3. `docs/02-network-topology.md`
-4. `docs/03-tool-contracts.md`
-5. `docs/04-build-order.md`
+3. `docs/02-network-topology.md` — IPA-specific gotchas
+4. `docs/03-tool-contracts.md` — exact signatures
+5. `docs/04-build-order.md` — milestones
 
-The build is staged across five milestones (M1-M5). Don't skip ahead.
-M1 is the round-trip proof; everything depends on it working.
+## API verification (done)
+
+The original spec assumed an `mcptools` API like `mcp_server() |>
+register_tool() |> serve_http()`. That's wrong. Actual mcptools 0.2.x:
+
+- `mcptools::mcp_server(tools = list(t1, t2))` — blocks the process,
+  serves over **stdio only**.
+- Requires `MCPTOOLS_CAN_BLOCK_PROCESS=true` env var.
+- Tools are `ellmer::tool()` outputs.
+
+To expose stdio MCP servers as SSE (which LibreChat needs for a
+remote-style server, since it's containerized and can't easily spawn
+host processes), we use **supergateway** (Node.js, npx-installed). It
+wraps `Rscript serve.R` and exposes `:7860/sse`.
+
+LibreChat reaches it via `host.docker.internal:7860`, which requires:
+1. `extra_hosts: host.docker.internal:host-gateway` in compose
+2. `mcpSettings.allowedDomains: [host.docker.internal]` in librechat.yaml
+
+Both are in `libchat/`.
 
 ## Environment assumptions
 
 - Linux x86_64.
 - IPA Workbench, RStudio Server 2025.09 ("Cucumberleaf Sunflower").
-- R 4.4+ with `ellmer`, `mcptools`, tidyverse installed via Nexus.
-- Docker daemon reachable; LibreChat compose stack already deployed at
-  `~/aistack/compose/`.
-- A bridge process at `localhost:9191` accepting bearer `1234`.
-- A long-running RStudio container; its ID is dynamic (read at startup).
+- R 4.4+ with packages installable via Nexus CRAN proxy.
+- Node.js + npx on host (for supergateway). If npm/Nexus is restricted,
+  we'd ship a pre-built supergateway tarball. v0 assumes npx works.
+- Docker daemon reachable (sibling-container model, see
+  `docs/02-network-topology.md`).
+- LibreChat compose stack already deployed at `~/aistack/compose/`.
+- A bridge process on host at `localhost:9191` accepting bearer `1234`.
+- Long-running RStudio container; ID is dynamic, looked up at startup.
 
-If any assumption is false, stop and report. Don't try to bootstrap a
-missing prerequisite.
+If any assumption is false, stop and report. Don't bootstrap missing
+prerequisites silently.
 
-## House style
+## House style (R)
 
-- R code: tidyverse, snake_case, complete standalone functions, no
-  comments unless explaining a non-obvious choice. No tryCatch unless
-  the spec asks for it (the contract says errors return as
-  conversational synthesis — that requires tryCatch in the delegate
-  function only).
-- Bash: `set -e` for tests, `set +e` for startup scripts (continue past
-  failures). Log to a file under `~/admin-scripts/`.
+- snake_case, tidyverse-flavored.
+- Complete standalone functions; no helpers buried in scripts that can't
+  be sourced separately.
+- No comments unless explaining a non-obvious choice.
+- `tryCatch` only where the spec calls for it (the delegate function's
+  outer error handler is one such place — failures must surface as
+  conversational synthesis, not stack traces to LibreChat).
+
+## House style (everywhere else)
+
+- Bash: `set +e` for startup scripts (continue past failures, log).
+  `set -e` for tests.
 - YAML: 2-space indent, no trailing whitespace.
-- Markdown: 80-char soft wrap, no h1 inside files (the filename is the
-  h1).
+- Markdown: 80-char soft wrap.
 
 ## Don't do
 
 - Don't add a new chat UI. LibreChat is the chat UI.
 - Don't store conversation state outside Mongo. LibreChat owns it.
-- Don't add authentication beyond what LibreChat already has.
-- Don't add streaming inside the contractor's tool calls. Final
-  synthesis is fine.
-- Don't pull from public package registries during install. Use Nexus.
-- Don't write to anywhere outside `~/aistack/workspace/` from the
-  contractor.
-- Don't add Registrum-specific or Norwegian-data-specific code. The
-  user is on-prem at a bank with their own data; this repo is generic.
+- Don't add streaming inside contractor tool calls. Final synthesis is
+  fine.
+- Don't pull from public registries during install. Use Nexus.
+- Don't write outside `~/aistack/workspace/` from the contractor.
+- Don't add domain-specific code (no Norwegian registry data, no
+  Registrum). Repo is generic.
 
 ## Deployment
 
-The repo is meant to be cloned to `~/r-delegator` on the IDE instance.
-Then the user (or a startup hook) runs:
-
 ```bash
-cd ~/r-delegator
-bash startup/user-defined-startup.sh
+git clone <repo> ~/r-delegator
+Rscript ~/r-delegator/r-mcp/install.R
+ln -sf ~/r-delegator/startup/user-defined-startup.sh \
+       ~/admin-scripts/user-defined-startup.sh
+bash ~/admin-scripts/user-defined-startup.sh
 ```
 
-That script is idempotent and brings up the whole stack from cold.
+The script is idempotent. Run it on every IDE restart (it auto-runs via
+the IPA startup hook).
 
-## Tests
+## Testing
 
-`tests/m1-roundtrip.sh` is the M1 acceptance test. It must pass before
-M2 begins. Each later milestone adds its own test.
+```bash
+# Automated checks
+bash tests/m1-roundtrip.sh
+bash tests/m2-tools.sh
+bash tests/m3-workspace.sh   # after M3 deploy
+bash tests/m4-restart.sh     # requires actual instance restart, manual
+bash tests/m5-skills.sh      # after M5 deploy
+```
+
+Tests fail loudly. M1 must pass before M2, etc.
 
 ## When stuck
 
-Don't speculate. Open a question in the form of a TODO comment in code,
-or a paragraph in the relevant doc, and stop. The human will resolve
-ambiguity.
+Don't speculate. Open a TODO comment in code, or a paragraph in the
+relevant doc, and stop. The human resolves ambiguity.
 
-## What to build first
+## Where things are
 
-Read `docs/04-build-order.md` for milestones. Right now we're at M1.
-Reference implementations are in:
-
-- `r-mcp/serve.R` — the MCP server. Ready as written; verify `mcptools`
-  API matches the assumed shape (`mcp_server`, `register_tool`,
-  `serve_http`). If not, adapt to actual mcptools API and document.
-- `skills/contractor-prompt.md` — the inner agent's system prompt.
-- `skills/orchestrator-prompt.md` — the LibreChat-side prompt addition.
-- `libchat/librechat.yaml` — config that wires the MCP server in.
-- `libchat/docker-compose.override.yml` — host.docker.internal mapping.
-- `startup/user-defined-startup.sh` — boot sequencing.
-- `tests/m1-roundtrip.sh` — acceptance test.
-
-Tasks for M1:
-
-1. Verify mcptools API. Adjust `r-mcp/serve.R` if needed.
-2. Verify ellmer's tool-registration API. Adjust if needed.
-3. Confirm LibreChat's MCP support actually advertises tools to the
-   model on this version. Some LibreChat versions need explicit endpoint
-   config to enable MCP.
-4. Test M1 round-trip locally on the actual IDE.
-5. Iterate on prompts until a 30-message conversation reliably triggers
-   delegations only when needed (not for "hello", not for "what's AUC",
-   yes for "summarize my dataframe").
-
-Do M1 fully before M2.
+```
+docs/                       design + architecture
+  00-spec-overview.md
+  01-architecture.md
+  02-network-topology.md
+  03-tool-contracts.md
+  04-build-order.md
+  05-frontend-design-brief.md
+r-mcp/                      Tier 2: the R MCP server
+  serve.R                   main entry, blocks on mcp_server()
+  install.R                 R deps via CRAN/Nexus
+  bootstrap.R               optional data-loading hook
+  run-supergateway.sh       wraps stdio in SSE on :7860
+libchat/                    Tier 1: LibreChat config
+  librechat.yaml            MCP wiring + bridge endpoint
+  docker-compose.override.yml  host.docker.internal mapping
+skills/                     reusable contractor checklists
+  contractor-prompt.md      system prompt for the inner agent
+  orchestrator-prompt.md    system prompt for LibreChat-side
+  inspect_dataframe.md
+  fit_lm.md
+  compare_groups.md
+workspace/                  M3: Shiny app to render artifacts
+  app.R
+  run.R
+startup/                    boot wiring for IPA
+  user-defined-startup.sh
+tests/                      acceptance per milestone
+```
