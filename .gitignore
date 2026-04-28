@@ -1,0 +1,18 @@
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+*.Rproj
+.env
+.env.local
+*.log
+*.bak
+node_modules/
+__pycache__/
+*.pyc
+
+# workspace artifacts at runtime
+workspace/
+data-node/
+qdrant_data/
+meili_data/

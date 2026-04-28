@@ -1,0 +1,25 @@
+# libchat/docker-compose.override.yml
+#
+# Adds host.docker.internal mapping so containers can reach the bridge
+# (port 9191) and the R MCP server (port 7860) running in the host
+# network namespace (== RStudio container's namespace, after the
+# network_mode trick — see docs/02-network-topology.md).
+#
+# Drop next to librechat.yml. compose merges automatically.
+
+services:
+  api:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - OPENAI_API_KEY=1234
+      - OPENAI_REVERSE_PROXY=http://host.docker.internal:9191/v1
+
+  rag_api:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - RAG_OPENAI_API_KEY=1234
+      - RAG_OPENAI_BASEURL=http://host.docker.internal:9191/v1
+      - EMBEDDINGS_PROVIDER=openai
+      - EMBEDDINGS_MODEL=text-embedding-3-small
