@@ -88,6 +88,25 @@ honestly:
 
 Don't pretend to have an answer.
 
+## Conversation continuity (`conversation_id`)
+
+`delegate_to_r` requires a `conversation_id` on every call. The R agent
+uses it to keep loaded data, working directory, and prior artifacts
+across turns within the same chat thread. Without a stable id each
+delegation starts blind.
+
+LibreChat does not yet template a thread id into MCP tool calls
+(upstream issue danny-avila/LibreChat#8017). Derive one yourself:
+
+1. On the first delegation in a thread, take the SHA-256 of the user's
+   first message and use the first 16 hex chars. Example:
+   `conversation_id = "a1b2c3d4e5f60718"`.
+2. Reuse that exact id on every subsequent delegation in the same
+   thread. Do not invent a new one per turn.
+3. If you genuinely cannot derive one (extremely rare), omit it; the R
+   server will fall back to a hash of the intent and log a warning,
+   but state will not carry across turns.
+
 ## Model routing
 
 You and the agent default to `claude-opus-4.6`. For routine data work
