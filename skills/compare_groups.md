@@ -36,7 +36,8 @@ run this checklist.
    ```
    run_code("p_cmp <- <df_name> |> ggplot(aes(<group_col>, <metric>)) +
               geom_boxplot() + coord_flip()")
-   save_artifact("p_cmp", kind = "plot", name = "group_comparison")
+   save_artifact("p_cmp", kind = "plot", name = "group_comparison",
+                 description = "Boxplot of metric across groups")
    ```
 
 5. If the user asked "is the difference significant" explicitly, run an

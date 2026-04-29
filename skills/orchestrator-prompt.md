@@ -67,14 +67,27 @@ Skills available (the agent can discover more via read_skill):
 
 ## How to integrate the result
 
-The agent returns a synthesis (string) and optionally an artifact (file
-path with workspace URL).
+The agent returns a structured object (schema_version = "2") with:
+
+- `summary` — string, 50–500 words synthesizing the work.
+- `run_id` — uuid for this delegation.
+- `exit_code` — 0 on success, non-zero on failure.
+- `artifacts` — list of `{path, name, kind, mime_type, description,
+  size_bytes, workspace_url, content_type, ...}`. Images ≤1 MB also
+  carry `inline_base64`; larger files come back as `resource_link`
+  (with a `file://` `uri`).
+- `trace` — one entry per inner tool call.
+- `token_usage` — `{input, output, cache_read}`.
+
+`synthesis` and `artifact` are kept as deprecated aliases for one
+release; prefer `summary` and `artifacts[]`.
 
 In your reply:
-- Use the synthesis as the body of your answer, in your own voice.
+- Use `summary` as the body of your answer, in your own voice.
 - Lead with the finding. Reference the actual numbers.
-- If there's an artifact, end with: "I saved [the plot / table /
+- If `artifacts` is non-empty, end with: "I saved [the plot / table /
   details] to your workspace — open it from the delegation card."
+- If `exit_code` is non-zero, relay the failure honestly.
 - Do not narrate the delegation ("I delegated to the R agent..."). The
   user knows. Just answer.
 
