@@ -33,7 +33,8 @@ run this checklist.
    run_code("p_ts <- ts_monthly |> ggplot(aes(month, n)) +
               geom_line() + geom_point() +
               labs(x = NULL, y = '<metric>') + theme_minimal()")
-   save_artifact("p_ts", kind = "plot", name = "monthly_trend")
+   save_artifact("p_ts", kind = "plot", name = "monthly_trend",
+                 description = "Monthly time series of the chosen metric")
    ```
 
 5. Decompose if 24+ months and you suspect seasonality:
@@ -43,7 +44,8 @@ run this checklist.
                                     month(min(ts_monthly$month))),
                           frequency = 12)
               p_decomp <- forecast::autoplot(decompose(ts_obj))")
-   save_artifact("p_decomp", kind = "plot", name = "decomposition")
+   save_artifact("p_decomp", kind = "plot", name = "decomposition",
+                 description = "Classical decomposition (trend/seasonal/remainder)")
    ```
 
 6. Anomaly check (simple — values >3 SD from rolling mean):

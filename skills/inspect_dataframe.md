@@ -40,7 +40,8 @@ about" a dataframe, run this checklist.
 7. Save a quick visual:
    ```
    run_code("p_eda <- GGally::ggpairs(<name> |> select(where(is.numeric)) |> head(1000))")
-   save_artifact("p_eda", kind = "plot", name = "<name>_pairs")
+   save_artifact("p_eda", kind = "plot", name = "<name>_pairs",
+                 description = "Pairwise scatter for numeric columns")
    ```
    (Skip if `GGally` not available; substitute `pairs()` or single
    histogram of the most interesting column.)

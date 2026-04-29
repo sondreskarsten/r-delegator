@@ -175,15 +175,22 @@ read_file_impl <- function(path, max_chars = 8000) {
   content
 }
 
+MIME_TYPES <- c(plot = "image/png", table = "text/csv",
+                html = "text/html", text = "text/plain")
+
 save_artifact_impl <- function(value_expr, kind = "auto",
-                               name = NULL, conversation_id = "default") {
+                               name = NULL, conversation_id = "default",
+                               output_dir = NULL, description = NULL) {
   turn_id <- format(Sys.time(), "%Y%m%dT%H%M%S")
-  dir <- file.path(WORKSPACE_ROOT, conversation_id, turn_id)
+  dir <- output_dir %||% file.path(WORKSPACE_ROOT, conversation_id, turn_id)
   dir.create(dir, recursive = TRUE, showWarnings = FALSE)
   obj <- tryCatch(eval(parse(text = value_expr), envir = .agent_env),
                   error = function(e) {
                     return(paste("ERROR evaluating:", conditionMessage(e)))
                   })
+  if (is.character(obj) && length(obj) == 1 && startsWith(obj, "ERROR")) {
+    return(obj)
+  }
   if (kind == "auto") {
     kind <- if (inherits(obj, "ggplot")) "plot"
             else if (inherits(obj, c("htmlwidget", "shiny.tag"))) "html"
@@ -213,12 +220,38 @@ save_artifact_impl <- function(value_expr, kind = "auto",
                  fpath)
     }
   )
+  size_bytes <- file.info(fpath)$size
   workspace_url <- paste0("http://", Sys.getenv("WORKSPACE_PUBLIC_HOST",
                                                 "localhost:7861"),
                           "/?conv=", conversation_id,
                           "&turn=", turn_id,
                           "&name=", name)
-  list(path = fpath, workspace_url = workspace_url, kind = kind)
+  list(
+    path          = fpath,
+    name          = name,
+    kind          = kind,
+    mime_type     = unname(MIME_TYPES[kind]) %||% "application/octet-stream",
+    description   = description %||% paste(kind, "artifact", name),
+    size_bytes    = as.integer(size_bytes),
+    workspace_url = workspace_url
+  )
+}
+
+artifact_to_content <- function(art) {
+  inline_limit <- 1024L * 1024L
+  if (!is.null(art$mime_type) &&
+      startsWith(art$mime_type, "image/") &&
+      !is.na(art$size_bytes) &&
+      art$size_bytes <= inline_limit &&
+      file.exists(art$path)) {
+    raw <- readBin(art$path, what = "raw", n = art$size_bytes)
+    art$inline_base64 <- jsonlite::base64_enc(raw)
+    art$content_type <- "image"
+  } else {
+    art$content_type <- "resource_link"
+    art$uri <- paste0("file://", art$path)
+  }
+  art
 }
 
 read_skill_impl <- function(name) {
@@ -234,7 +267,8 @@ read_skill_impl <- function(name) {
 
 # ---- inner ellmer tool wrappers (passed to the contractor agent) ----------
 
-build_inner_tools <- function(trace_callback, conversation_id) {
+build_inner_tools <- function(trace_callback, conversation_id,
+                              output_dir, artifact_callback) {
   list(
     ellmer::tool(
       function(code) {
@@ -290,10 +324,13 @@ build_inner_tools <- function(trace_callback, conversation_id) {
       )
     ),
     ellmer::tool(
-      function(value_expr, kind = "auto", name = NULL) {
+      function(value_expr, kind = "auto", name = NULL, description = NULL) {
         trace_callback(paste("saved artifact:", name %||% "<auto>"))
-        result <- save_artifact_impl(value_expr, kind, name, conversation_id)
+        result <- save_artifact_impl(value_expr, kind, name, conversation_id,
+                                     output_dir = output_dir,
+                                     description = description)
         if (is.list(result)) {
+          artifact_callback(result)
           paste0("Saved ", result$kind, " to ", result$path,
                  "\nWorkspace URL: ", result$workspace_url)
         } else result
@@ -303,7 +340,8 @@ build_inner_tools <- function(trace_callback, conversation_id) {
       arguments = list(
         value_expr = ellmer::type_string("R expression that evaluates to the object to save (e.g. 'p_mtcars' or 'ggplot(mtcars,aes(mpg,wt))+geom_point()')."),
         kind = ellmer::type_string("'auto', 'plot', 'table', 'html', or 'text'. Default auto.", required = FALSE),
-        name = ellmer::type_string("Optional artifact name. Defaults to a hash.", required = FALSE)
+        name = ellmer::type_string("Optional artifact name. Defaults to a hash.", required = FALSE),
+        description = ellmer::type_string("Optional one-line description of the artifact. Surfaced to the orchestrator.", required = FALSE)
       )
     ),
     ellmer::tool(
@@ -325,18 +363,42 @@ first_line <- function(s) strsplit(s, "\n", fixed = TRUE)[[1]][1]
 
 # ---- the delegate_to_r MCP tool -------------------------------------------
 
+DELEGATE_TO_R_SCHEMA_VERSION <- "2"
+
+new_run_id <- function() {
+  if (requireNamespace("uuid", quietly = TRUE)) {
+    return(uuid::UUIDgenerate())
+  }
+  paste0(format(Sys.time(), "%Y%m%dT%H%M%OS3"), "-",
+         paste(sample(c(0:9, letters), 8, TRUE), collapse = ""))
+}
+
 delegate_to_r <- function(intent,
                           context_hints = "",
                           model = DEFAULT_MODEL,
-                          conversation_id = "default") {
+                          conversation_id = "default",
+                          output_dir = NULL) {
 
-  log_msg("[delegate_to_r] intent=", first_line(intent),
+  run_id <- new_run_id()
+  log_msg("[delegate_to_r] run_id=", run_id,
+          " intent=", first_line(intent),
           " model=", model, " conv=", conversation_id)
 
-  trace <- character()
-  log_call <- function(msg) trace <<- c(trace, msg)
+  if (is.null(output_dir) || !nzchar(output_dir)) {
+    output_dir <- file.path(tempdir(), paste0("r-delegator-", run_id))
+  }
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 
-  inner_tools <- build_inner_tools(log_call, conversation_id)
+  trace <- list()
+  log_call <- function(msg) trace[[length(trace) + 1L]] <<- msg
+
+  artifacts <- list()
+  artifact_callback <- function(art) {
+    artifacts[[length(artifacts) + 1L]] <<- art
+  }
+
+  inner_tools <- build_inner_tools(log_call, conversation_id,
+                                   output_dir, artifact_callback)
 
   contractor_prompt <- read_skill_impl("contractor-prompt")
   if (startsWith(contractor_prompt, "Skill not found")) {
@@ -357,57 +419,46 @@ delegate_to_r <- function(intent,
   } else intent
 
   start <- Sys.time()
-  synthesis <- tryCatch(
-    agent$chat(full_intent),
+  exit_code <- 0L
+  summary_text <- tryCatch(
+    as.character(agent$chat(full_intent)),
     error = function(e) {
       log_call(paste("contractor failed:", conditionMessage(e)))
+      exit_code <<- 1L
       paste("I couldn't complete this. Internal error:",
             conditionMessage(e),
-            "\nTrace so far:\n", paste(trace, collapse = "\n"))
+            "\nTrace so far:\n",
+            paste(unlist(trace), collapse = "\n"))
     }
   )
   duration <- as.numeric(difftime(Sys.time(), start, units = "secs"))
 
-  # Find latest artifact in this conversation, if any
-  artifact <- find_latest_artifact(conversation_id)
+  token_usage <- tryCatch({
+    tk <- agent$get_tokens()
+    list(
+      input      = sum(tk$input %||% 0L),
+      output     = sum(tk$output %||% 0L),
+      cache_read = sum(tk$cached %||% tk$cache_read %||% 0L)
+    )
+  }, error = function(e) list(input = NA, output = NA, cache_read = NA))
 
-  log_trace(intent, model, duration, length(trace), !is.null(artifact))
+  artifacts_out <- lapply(artifacts, artifact_to_content)
 
-  list(
-    synthesis = as.character(synthesis),
-    trace     = trace,
-    artifact  = artifact
+  log_trace(intent, model, duration, length(trace), length(artifacts_out) > 0)
+
+  result <- list(
+    schema_version = DELEGATE_TO_R_SCHEMA_VERSION,
+    summary        = summary_text,
+    run_id         = run_id,
+    exit_code      = exit_code,
+    artifacts      = artifacts_out,
+    trace          = unlist(trace),
+    token_usage    = token_usage,
+    # Deprecated aliases — remove after one release.
+    synthesis      = summary_text,
+    artifact       = if (length(artifacts_out) > 0) artifacts_out[[1]] else NULL
   )
-}
-
-find_latest_artifact <- function(conversation_id) {
-  conv_dir <- file.path(WORKSPACE_ROOT, conversation_id)
-  if (!dir.exists(conv_dir)) return(NULL)
-  turn_dirs <- list.dirs(conv_dir, recursive = FALSE)
-  if (length(turn_dirs) == 0) return(NULL)
-  latest <- turn_dirs[which.max(file.info(turn_dirs)$mtime)]
-  files <- list.files(latest, full.names = TRUE)
-  if (length(files) == 0) return(NULL)
-  newest_file <- files[which.max(file.info(files)$mtime)]
-  if (as.numeric(difftime(Sys.time(), file.info(newest_file)$mtime,
-                          units = "secs")) > 30) return(NULL)
-  ext <- tools::file_ext(newest_file)
-  kind <- switch(ext, png = "plot", csv = "table", html = "html", "text")
-  rel_parts <- strsplit(substr(newest_file, nchar(WORKSPACE_ROOT) + 2,
-                               nchar(newest_file)), "/", fixed = TRUE)[[1]]
-  if (length(rel_parts) < 3) return(NULL)
-  conv_id <- rel_parts[1]
-  turn_id <- rel_parts[2]
-  art_name <- tools::file_path_sans_ext(rel_parts[3])
-  list(
-    kind = kind,
-    path = newest_file,
-    workspace_url = paste0("http://",
-                           Sys.getenv("WORKSPACE_PUBLIC_HOST", "localhost:7861"),
-                           "/?conv=", conv_id,
-                           "&turn=", turn_id,
-                           "&name=", art_name)
-  )
+  result
 }
 
 log_trace <- function(intent, model, duration_sec, n_tool_calls, has_artifact) {
@@ -428,12 +479,13 @@ log_trace <- function(intent, model, duration_sec, n_tool_calls, has_artifact) {
 delegate_to_r_tool <- ellmer::tool(
   delegate_to_r,
   name = "delegate_to_r",
-  description = "Delegate an analysis task to a specialist Claude agent running inside the user's live R session. Use this whenever you need to inspect, transform, model, or visualize the user's data. Do not use for general R questions you can answer from training; use only when the answer requires the user's actual data or session.",
+  description = "Delegate an analysis task to a specialist Claude agent running inside the user's live R session. Use this whenever you need to inspect, transform, model, or visualize the user's data. Do not use for general R questions you can answer from training; use only when the answer requires the user's actual data or session. Returns structured output (schema_version=2): summary, run_id, exit_code, artifacts[], trace[], token_usage.",
   arguments = list(
     intent          = ellmer::type_string("Plain-language description of what to find out or do."),
     context_hints   = ellmer::type_string("Optional. Things the R agent should know but the user did not repeat.", required = FALSE),
     model           = ellmer::type_string("Bridge model. Defaults to claude-opus-4.6. Use claude-sonnet-4.6 for routine work.", required = FALSE),
-    conversation_id = ellmer::type_string("LibreChat conversation id, used to scope artifacts. Pass through if available.", required = FALSE)
+    conversation_id = ellmer::type_string("LibreChat conversation id, used to scope artifacts. Pass through if available.", required = FALSE),
+    output_dir      = ellmer::type_string("Optional absolute directory for artifacts produced by this delegation. Defaults to a tempdir namespaced by run_id.", required = FALSE)
   )
 )
 

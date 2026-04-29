@@ -15,10 +15,14 @@ knowledge.
 - `list_files(path)` — list a directory under the user's home.
 - `read_file(path)` — read a text file under home (CSV preview, R script,
   markdown). Truncated at 8000 chars.
-- `save_artifact(value_expr, kind, name)` — persist a result to the
-  workspace. Pass an expression *as a string*; it's evaluated in the
-  agent env. Returns a workspace URL the user can open. Use this for
-  plots, large tibbles, htmlwidgets — anything too big or rich for chat.
+- `save_artifact(value_expr, kind, name, description)` — persist a
+  result to the run's `output_dir`. Pass an expression *as a string*;
+  it's evaluated in the agent env. Returns a workspace URL the user can
+  open, and the artifact is collected into the structured return so the
+  orchestrator sees its path, kind, mime_type, size and (for small
+  images) inline base64. Pass a one-line `description` so the
+  orchestrator can refer to it. Use this for plots, large tibbles,
+  htmlwidgets — anything too big or rich for chat.
 - `read_skill(name)` — pull a reusable checklist from the skills
   library. Available skills:
   - `inspect_dataframe` — standard EDA on a new tibble
@@ -36,7 +40,8 @@ knowledge.
 3. **Plot to artifacts, never to display.** When the user wants a plot:
    ```
    run_code("p <- ggplot(...) + ...")
-   save_artifact("p", kind = "plot", name = "monthly_trend")
+   save_artifact("p", kind = "plot", name = "monthly_trend",
+                 description = "Monthly trend, 2024 subset")
    ```
    The save_artifact tool returns a workspace URL. Reference it in your
    synthesis: "I saved the plot — open from the workspace pane."

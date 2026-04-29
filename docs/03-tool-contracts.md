@@ -17,34 +17,59 @@ ellmer::tool(
     intent          = ellmer::type_string("Plain-language description of what to find out or do."),
     context_hints   = ellmer::type_string("Optional. Things the R agent should know but the user did not repeat.", required = FALSE),
     model           = ellmer::type_string("Bridge model. Defaults to claude-opus-4.6.", required = FALSE),
-    conversation_id = ellmer::type_string("LibreChat conversation id, used to scope artifacts.", required = FALSE)
+    conversation_id = ellmer::type_string("LibreChat conversation id, used to scope artifacts.", required = FALSE),
+    output_dir      = ellmer::type_string("Optional absolute directory for artifacts. Defaults to a tempdir namespaced by run_id.", required = FALSE)
   )
 )
 ```
 
-### Return shape
+### Return shape (schema_version = "2")
 
 ```json
 {
-  "synthesis": "string, 50-500 words summarizing the work and findings",
+  "schema_version": "2",
+  "summary": "string, 50-500 words synthesizing the work and findings",
+  "run_id": "uuid for this delegation",
+  "exit_code": 0,
+  "artifacts": [
+    {
+      "path": "/abs/path/to/file.png",
+      "name": "monthly_trend",
+      "kind": "plot",
+      "mime_type": "image/png",
+      "description": "Monthly trend, 2024 subset",
+      "size_bytes": 41244,
+      "workspace_url": "http://localhost:7861/?conv=...&turn=...&name=...",
+      "content_type": "image",
+      "inline_base64": "iVBORw0KGgo..."
+    }
+  ],
   "trace": ["string, one entry per inner tool call"],
-  "artifact": {
-    "kind": "plot | table | html | text",
-    "path": "string, filesystem path",
-    "workspace_url": "string, /workspace/<conv>/<turn>/<name>"
-  }
+  "token_usage": { "input": 1234, "output": 567, "cache_read": 0 }
 }
 ```
 
-`artifact` is `null` when the answer is text-only.
+`artifacts` is an empty list when the answer is text-only. Images
+≤1 MB carry `inline_base64` (rendered natively by LibreChat); larger
+files come back with `content_type = "resource_link"` and a
+`uri = "file://..."` instead.
+
+For one release the deprecated aliases `synthesis` (= `summary`) and
+`artifact` (= `artifacts[[1]]`) are also returned, so consumers that
+haven't migrated yet keep working. Detect the new schema via
+`schema_version`.
 
 ### Failure shape
 
 ```json
 {
-  "synthesis": "I couldn't complete this. The R session doesn't have an object called `kunngjoring`. Did you mean `kunngjoring_inventory`?",
+  "schema_version": "2",
+  "summary": "I couldn't complete this. The R session doesn't have an object called `kunngjoring`. Did you mean `kunngjoring_inventory`?",
+  "run_id": "...",
+  "exit_code": 1,
+  "artifacts": [],
   "trace": ["listed session objects (47 found, none matching)", "tried exists('kunngjoring') → FALSE"],
-  "artifact": null
+  "token_usage": { "input": 0, "output": 0, "cache_read": 0 }
 }
 ```
 
@@ -77,11 +102,14 @@ Wraps `list.files()`. Restricted to home dir. Refuses paths outside.
 
 Read a text file under home. Truncates at 8000 chars.
 
-### `save_artifact(value_expr: string, kind: string = "auto", name: string = NULL) -> string`
+### `save_artifact(value_expr: string, kind: string = "auto", name: string = NULL, description: string = NULL) -> string`
 
-Evaluate `value_expr` in `.agent_env`, persist the result to
-`~/aistack/workspace/<conv>/<turn>/<name>.<ext>`. Returns a workspace
-URL string.
+Evaluate `value_expr` in `.agent_env`, persist the result either to
+the run's `output_dir` (when `delegate_to_r` was called with one) or
+to `~/aistack/workspace/<conv>/<turn>/<name>.<ext>`. Records the
+artifact (with path, kind, mime_type, size, optional description) on
+the delegation's structured return. Returns a workspace URL string to
+the contractor for inclusion in its synthesis.
 
 `kind = "auto"` infers from object class:
 - `ggplot` → png via `ggsave`

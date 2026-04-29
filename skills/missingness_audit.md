@@ -42,7 +42,8 @@ When the user asks about NAs, missing values, "where's data missing",
 5. Missingness heatmap if naniar is available:
    ```
    run_code("p_miss <- naniar::vis_miss(<df_name> |> sample_n(min(5000, n())))")
-   save_artifact("p_miss", kind = "plot", name = "missingness_heatmap")
+   save_artifact("p_miss", kind = "plot", name = "missingness_heatmap",
+                 description = "Missingness heatmap across columns")
    ```
 
 ## Synthesis structure

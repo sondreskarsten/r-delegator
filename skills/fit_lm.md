@@ -34,7 +34,8 @@ predicting Y from X1, X2", "what predicts Y" — run this checklist.
 6. Diagnostic plot:
    ```
    run_code("p_diag <- ggfortify::autoplot(m)")
-   save_artifact("p_diag", kind = "plot", name = "lm_diagnostics")
+   save_artifact("p_diag", kind = "plot", name = "lm_diagnostics",
+                 description = "LM diagnostic plots (residuals, QQ, leverage)")
    ```
    (Fall back to `par(mfrow=c(2,2)); plot(m)` if ggfortify not present.)
 
