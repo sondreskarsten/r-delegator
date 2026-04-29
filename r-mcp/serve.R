@@ -41,9 +41,13 @@ LOG_PATH       <- Sys.getenv("R_MCP_LOG",
 TRACE_LOG      <- Sys.getenv("R_MCP_TRACE_LOG",
                              file.path(Sys.getenv("HOME"),
                                        "r-delegator/r-mcp/trace.jsonl"))
+SESSIONS_ROOT  <- Sys.getenv("R_MCP_SESSIONS_ROOT",
+                             file.path(Sys.getenv("HOME"),
+                                       ".r-delegator/sessions"))
 
 dir.create(WORKSPACE_ROOT, recursive = TRUE, showWarnings = FALSE)
 dir.create(dirname(LOG_PATH), recursive = TRUE, showWarnings = FALSE)
+dir.create(SESSIONS_ROOT, recursive = TRUE, showWarnings = FALSE)
 
 log_msg <- function(...) {
   cat(format(Sys.time(), "%FT%T"), " ", ..., "\n", sep = "",
@@ -73,6 +77,113 @@ bootstrap <- Sys.getenv("R_MCP_BOOTSTRAP", "")
 if (nzchar(bootstrap) && file.exists(bootstrap)) {
   log_msg("[serve.R] sourcing bootstrap: ", bootstrap)
   sys.source(bootstrap, envir = .agent_env)
+}
+
+# Snapshot of the freshly-bootstrapped agent env, used as the seed for
+# new conversations.
+.agent_env_seed_names <- ls(envir = .agent_env, all.names = TRUE)
+.agent_env_seed <- mget(.agent_env_seed_names, envir = .agent_env)
+
+# ---- per-conversation session persistence ---------------------------------
+
+session_dir <- function(conversation_id) {
+  file.path(SESSIONS_ROOT, conversation_id)
+}
+
+load_session <- function(conversation_id) {
+  # Clear current agent env back to the bootstrap seed.
+  rm(list = ls(envir = .agent_env, all.names = TRUE), envir = .agent_env)
+  for (nm in names(.agent_env_seed)) {
+    assign(nm, .agent_env_seed[[nm]], envir = .agent_env)
+  }
+
+  dir <- session_dir(conversation_id)
+  if (!dir.exists(dir)) {
+    dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+    log_msg("[load_session] new conversation: ", conversation_id)
+    return(invisible(NULL))
+  }
+
+  env_path <- file.path(dir, "env.rds")
+  if (file.exists(env_path)) {
+    saved <- tryCatch(readRDS(env_path), error = function(e) {
+      log_msg("[load_session] failed to read env.rds: ", conditionMessage(e))
+      NULL
+    })
+    if (is.list(saved)) {
+      for (nm in names(saved)) {
+        assign(nm, saved[[nm]], envir = .agent_env)
+      }
+    }
+  }
+
+  manifest_path <- file.path(dir, "manifest.json")
+  if (file.exists(manifest_path)) {
+    manifest <- tryCatch(jsonlite::fromJSON(manifest_path),
+                         error = function(e) NULL)
+    if (!is.null(manifest)) {
+      pkgs <- manifest$packages
+      if (length(pkgs) > 0) {
+        for (p in pkgs) {
+          suppressPackageStartupMessages(
+            tryCatch(
+              do.call(library, list(p, character.only = TRUE,
+                                    quietly = TRUE)),
+              error = function(e) {
+                log_msg("[load_session] could not attach pkg ", p, ": ",
+                        conditionMessage(e))
+              }
+            )
+          )
+        }
+      }
+      if (!is.null(manifest$cwd) && dir.exists(manifest$cwd)) {
+        try(setwd(manifest$cwd), silent = TRUE)
+      }
+    }
+  }
+  invisible(NULL)
+}
+
+save_session <- function(conversation_id) {
+  dir <- session_dir(conversation_id)
+  dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Snapshot user-created objects (everything not in the seed).
+  cur_names <- ls(envir = .agent_env, all.names = TRUE)
+  user_names <- setdiff(cur_names, .agent_env_seed_names)
+  user_objs <- list()
+  for (nm in user_names) {
+    val <- tryCatch(get(nm, envir = .agent_env), error = function(e) NULL)
+    ok <- tryCatch({
+      serialize(val, NULL); TRUE
+    }, error = function(e) FALSE)
+    if (ok) user_objs[[nm]] <- val
+  }
+  saveRDS(user_objs, file.path(dir, "env.rds"))
+
+  attached <- grep("^package:", search(), value = TRUE)
+  pkgs <- sub("^package:", "", attached)
+  pkgs <- setdiff(pkgs, c("base", "stats", "graphics", "grDevices",
+                          "utils", "datasets", "methods"))
+
+  artifacts <- character()
+  conv_workspace <- file.path(WORKSPACE_ROOT, conversation_id)
+  if (dir.exists(conv_workspace)) {
+    artifacts <- list.files(conv_workspace, recursive = TRUE,
+                            full.names = FALSE)
+  }
+
+  manifest <- list(
+    conversation_id = conversation_id,
+    updated_at      = format(Sys.time(), "%FT%T"),
+    cwd             = getwd(),
+    packages        = pkgs,
+    artifacts       = artifacts
+  )
+  writeLines(jsonlite::toJSON(manifest, auto_unbox = TRUE, pretty = TRUE),
+             file.path(dir, "manifest.json"))
+  invisible(NULL)
 }
 
 # ---- contractor inner tools (run in .agent_env) ---------------------------
@@ -328,10 +439,20 @@ first_line <- function(s) strsplit(s, "\n", fixed = TRUE)[[1]][1]
 delegate_to_r <- function(intent,
                           context_hints = "",
                           model = DEFAULT_MODEL,
-                          conversation_id = "default") {
+                          conversation_id = NULL) {
+
+  if (is.null(conversation_id) || !nzchar(conversation_id)) {
+    fallback <- paste0("fallback-",
+                       substr(digest::digest(intent, algo = "sha256"), 1, 16))
+    log_msg("[delegate_to_r] WARNING: conversation_id missing; ",
+            "using ", fallback)
+    conversation_id <- fallback
+  }
 
   log_msg("[delegate_to_r] intent=", first_line(intent),
           " model=", model, " conv=", conversation_id)
+
+  load_session(conversation_id)
 
   trace <- character()
   log_call <- function(msg) trace <<- c(trace, msg)
@@ -367,6 +488,10 @@ delegate_to_r <- function(intent,
     }
   )
   duration <- as.numeric(difftime(Sys.time(), start, units = "secs"))
+
+  tryCatch(save_session(conversation_id), error = function(e) {
+    log_msg("[delegate_to_r] save_session failed: ", conditionMessage(e))
+  })
 
   # Find latest artifact in this conversation, if any
   artifact <- find_latest_artifact(conversation_id)
@@ -433,7 +558,7 @@ delegate_to_r_tool <- ellmer::tool(
     intent          = ellmer::type_string("Plain-language description of what to find out or do."),
     context_hints   = ellmer::type_string("Optional. Things the R agent should know but the user did not repeat.", required = FALSE),
     model           = ellmer::type_string("Bridge model. Defaults to claude-opus-4.6. Use claude-sonnet-4.6 for routine work.", required = FALSE),
-    conversation_id = ellmer::type_string("LibreChat conversation id, used to scope artifacts. Pass through if available.", required = FALSE)
+    conversation_id = ellmer::type_string("Stable identifier for the LibreChat thread this call belongs to. REQUIRED so multi-turn delegations share state (loaded data, working dir, prior artifacts). If LibreChat does not template a thread id for you, derive a deterministic one: SHA-256 of the first user message of the thread, or a UUID you assign on first delegation and reuse for the rest of the thread.", required = TRUE)
   )
 )
 
